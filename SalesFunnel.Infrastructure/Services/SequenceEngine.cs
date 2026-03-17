@@ -1,3 +1,5 @@
+using Microsoft.AspNetCore.WebUtilities;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
 using SalesFunnel.Core.Entities;
 using SalesFunnel.Core.Enums;
@@ -7,7 +9,7 @@ namespace SalesFunnel.Infrastructure.Services;
 
 /// <summary>
 /// Core automation engine: enrolls leads into campaign sequences, delivers
-/// messages via Email/SMS, and advances or pauses the sequence based on lead behaviour.
+/// messages via Email / SMS / Voice, and advances or pauses based on lead behaviour.
 /// </summary>
 public class SequenceEngine : ISequenceEngine
 {
@@ -16,8 +18,10 @@ public class SequenceEngine : ISequenceEngine
     private readonly ILeadActivityRepository _activities;
     private readonly IEmailService _email;
     private readonly ISmsService _sms;
+    private readonly IVoiceCallService _voice;
     private readonly IAILeadScoringService _aiScoring;
     private readonly ILogger<SequenceEngine> _logger;
+    private readonly string _apiBaseUrl;
 
     public SequenceEngine(
         ILeadRepository leads,
@@ -25,7 +29,9 @@ public class SequenceEngine : ISequenceEngine
         ILeadActivityRepository activities,
         IEmailService email,
         ISmsService sms,
+        IVoiceCallService voice,
         IAILeadScoringService aiScoring,
+        IConfiguration config,
         ILogger<SequenceEngine> logger)
     {
         _leads = leads;
@@ -33,8 +39,10 @@ public class SequenceEngine : ISequenceEngine
         _activities = activities;
         _email = email;
         _sms = sms;
+        _voice = voice;
         _aiScoring = aiScoring;
         _logger = logger;
+        _apiBaseUrl = config["ApiBaseUrl"] ?? "http://localhost:8080";
     }
 
     // -------------------------------------------------------------------------
@@ -56,12 +64,10 @@ public class SequenceEngine : ISequenceEngine
         }
 
         lead.CampaignId = campaignId;
-        lead.CurrentSequenceStep = 0;  // will be set to 1 by ExecuteStep
+        lead.CurrentSequenceStep = 0;
 
-        // AI score on enrolment
         await RefreshAiScoreAsync(lead, ct);
 
-        // Send step 1 immediately
         var firstStep = campaign.SequenceSteps.OrderBy(s => s.StepOrder).First();
         await ExecuteStepAsync(lead, firstStep, ct);
 
@@ -70,19 +76,18 @@ public class SequenceEngine : ISequenceEngine
     }
 
     // -------------------------------------------------------------------------
-    // Process due follow-ups (called by Hangfire every 15 min)
+    // Process due follow-ups  (Hangfire every 15 min)
     // -------------------------------------------------------------------------
 
     public async Task ProcessDueFollowUpsAsync(CancellationToken ct = default)
     {
-        var dueleads = await _leads.GetDueForFollowUpAsync(DateTime.UtcNow, ct);
+        var dueLeads = await _leads.GetDueForFollowUpAsync(DateTime.UtcNow, ct);
         var count = 0;
 
-        foreach (var lead in dueleads)
+        foreach (var lead in dueLeads)
         {
             if (lead.OptedOut || lead.CampaignId == null) continue;
 
-            // Check if lead has replied — pause automation if so
             if (await _activities.HasRepliedAsync(lead.Id, ct))
             {
                 lead.NextFollowUpAt = null;
@@ -101,12 +106,11 @@ public class SequenceEngine : ISequenceEngine
 
             if (nextStep == null)
             {
-                // No more steps — mark unresponsive
                 lead.NextFollowUpAt = null;
-                if (lead.Status == LeadStatus.New || lead.Status == LeadStatus.Contacted)
+                if (lead.Status is LeadStatus.New or LeadStatus.Contacted)
                     lead.Status = LeadStatus.Unresponsive;
                 await _leads.UpdateAsync(lead, ct);
-                _logger.LogInformation("Lead {LeadId} has completed all sequence steps.", lead.Id);
+                _logger.LogInformation("Lead {LeadId} completed all sequence steps.", lead.Id);
                 continue;
             }
 
@@ -119,7 +123,7 @@ public class SequenceEngine : ISequenceEngine
     }
 
     // -------------------------------------------------------------------------
-    // Handle reply (called by webhook controller)
+    // Handle reply  (webhook)
     // -------------------------------------------------------------------------
 
     public async Task HandleLeadReplyAsync(Guid leadId, string replyText, CancellationToken ct = default)
@@ -136,7 +140,7 @@ public class SequenceEngine : ISequenceEngine
         }, ct);
 
         lead.Status = LeadStatus.Contacted;
-        lead.NextFollowUpAt = null;  // pause automation
+        lead.NextFollowUpAt = null;
         await _leads.UpdateAsync(lead, ct);
 
         _logger.LogInformation("Lead {LeadId} replied. Automation paused.", leadId);
@@ -159,14 +163,22 @@ public class SequenceEngine : ISequenceEngine
                 break;
 
             case ChannelType.Sms:
-                var smsBody = step.BodyTemplate;
-                foreach (var kv in variables)
-                    smsBody = smsBody.Replace($"{{{{{kv.Key}}}}}", kv.Value);
+                var smsBody = variables.Aggregate(step.BodyTemplate,
+                    (s, kv) => s.Replace($"{{{{{kv.Key}}}}}", kv.Value));
                 sent = await _sms.SendAsync(lead.Phone, smsBody, ct);
                 break;
 
+            case ChannelType.VoiceCall:
+                var voiceMsg = variables.Aggregate(step.BodyTemplate,
+                    (s, kv) => s.Replace($"{{{{{kv.Key}}}}}", kv.Value));
+                // Encode message as URL-safe base64 so TwiML controller can serve it
+                var encoded = WebEncoders.Base64UrlEncode(System.Text.Encoding.UTF8.GetBytes(voiceMsg));
+                var twimlUrl = $"{_apiBaseUrl}/twiml/say?msg={encoded}";
+                sent = await _voice.InitiateCallAsync(lead.Phone, twimlUrl, ct);
+                break;
+
             default:
-                _logger.LogWarning("Channel {Channel} not yet implemented.", step.Channel);
+                _logger.LogWarning("Channel {Channel} not implemented.", step.Channel);
                 sent = false;
                 break;
         }
@@ -207,7 +219,7 @@ public class SequenceEngine : ISequenceEngine
         }
         catch (Exception ex)
         {
-            _logger.LogWarning(ex, "AI scoring failed for lead {LeadId}. Continuing without score.", lead.Id);
+            _logger.LogWarning(ex, "AI scoring failed for lead {LeadId}.", lead.Id);
         }
     }
 

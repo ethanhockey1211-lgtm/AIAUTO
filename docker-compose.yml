@@ -1,19 +1,42 @@
 version: "3.9"
 
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: salesfunnel-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: salesfunnel
+      POSTGRES_USER: ${POSTGRES_USER:-sfuser}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sfuser} -d salesfunnel"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
   salesfunnel-api:
     build:
       context: .
       dockerfile: Dockerfile
     container_name: salesfunnel-api
     restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports:
       - "8080:8080"
     environment:
-      # ── Database ──────────────────────────────────────────────────────────
-      - ConnectionStrings__Default=Data Source=/app/data/salesfunnel.db
+      # ── Database (Postgres) ──────────────────────────────────────────────────
+      - ConnectionStrings__Default=Host=postgres;Database=salesfunnel;Username=${POSTGRES_USER:-sfuser};Password=${POSTGRES_PASSWORD}
+      - ConnectionStrings__Hangfire=Host=postgres;Database=salesfunnel;Username=${POSTGRES_USER:-sfuser};Password=${POSTGRES_PASSWORD}
 
-      # ── Secrets — override via .env file or Docker secrets in prod ────────
+      # ── Public API base URL (used for TwiML callback URLs) ──────────────────
+      - ApiBaseUrl=${API_BASE_URL:-http://localhost:8080}
+
+      # ── Secrets ──────────────────────────────────────────────────────────────
       - SendGrid__ApiKey=${SENDGRID_API_KEY}
       - SendGrid__FromEmail=${SENDGRID_FROM_EMAIL}
       - SendGrid__FromName=${SENDGRID_FROM_NAME}
@@ -21,11 +44,24 @@ services:
       - Twilio__AuthToken=${TWILIO_AUTH_TOKEN}
       - Twilio__FromNumber=${TWILIO_FROM_NUMBER}
       - Anthropic__ApiKey=${ANTHROPIC_API_KEY}
+      - Webhooks__CalComSecret=${CALCOM_WEBHOOK_SECRET}
+      - Webhooks__CalendlySecret=${CALENDLY_WEBHOOK_SECRET}
     volumes:
-      # Persist SQLite DB and logs outside the container
-      - salesfunnel-data:/app/data
       - salesfunnel-logs:/app/logs
 
+  dashboard:
+    build:
+      context: ./dashboard
+      dockerfile: Dockerfile
+    container_name: salesfunnel-dashboard
+    restart: unless-stopped
+    depends_on:
+      - salesfunnel-api
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8080
+
 volumes:
-  salesfunnel-data:
+  postgres-data:
   salesfunnel-logs:

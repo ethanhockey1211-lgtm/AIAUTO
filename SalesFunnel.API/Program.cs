@@ -1,5 +1,6 @@
 using Hangfire;
 using Hangfire.MemoryStorage;
+using Hangfire.PostgreSql;
 using Microsoft.EntityFrameworkCore;
 using Serilog;
 using SalesFunnel.API.BackgroundJobs;
@@ -18,13 +19,23 @@ Log.Logger = new LoggerConfiguration()
 
 builder.Host.UseSerilog();
 
-// ─── Infrastructure + Repositories + Services ────────────────────────────────
+// ─── Infrastructure ───────────────────────────────────────────────────────────
 builder.Services.AddInfrastructure(builder.Configuration);
 
 // ─── Hangfire ─────────────────────────────────────────────────────────────────
-// Uses in-memory storage by default (free). Swap to SQL Server / Postgres for prod.
-builder.Services.AddHangfire(config =>
-    config.UseMemoryStorage());
+// Uses PostgreSQL when a Postgres connection string is provided; falls back to
+// in-memory storage for local dev with SQLite.
+var hangfireConn = builder.Configuration.GetConnectionString("Hangfire")
+                ?? builder.Configuration.GetConnectionString("Default")
+                ?? string.Empty;
+
+builder.Services.AddHangfire(cfg =>
+{
+    if (hangfireConn.StartsWith("Host=", StringComparison.OrdinalIgnoreCase))
+        cfg.UsePostgreSqlStorage(o => o.UseNpgsqlConnection(hangfireConn));
+    else
+        cfg.UseMemoryStorage();
+});
 builder.Services.AddHangfireServer();
 
 // ─── Controllers + Swagger ───────────────────────────────────────────────────
@@ -34,13 +45,13 @@ builder.Services.AddSwaggerGen(c =>
 {
     c.SwaggerDoc("v1", new()
     {
-        Title   = "Sales Funnel Automation API",
-        Version = "v1",
-        Description = "AI-powered lead management and automated follow-up sequences."
+        Title       = "Sales Funnel Automation API",
+        Version     = "v1",
+        Description = "AI-powered lead management, multi-channel sequences, and calendar integrations."
     });
 });
 
-// ─── CORS (allow all for dev) ─────────────────────────────────────────────────
+// ─── CORS ─────────────────────────────────────────────────────────────────────
 builder.Services.AddCors(o => o.AddDefaultPolicy(p =>
     p.AllowAnyOrigin().AllowAnyMethod().AllowAnyHeader()));
 
@@ -50,25 +61,19 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-    db.Database.EnsureCreated();  // replace with db.Database.Migrate() when using EF migrations
+    db.Database.EnsureCreated();
 }
 
 // ─── Middleware ───────────────────────────────────────────────────────────────
-if (app.Environment.IsDevelopment())
-{
-    app.UseSwagger();
-    app.UseSwaggerUI(c => c.SwaggerEndpoint("/swagger/v1/swagger.json", "Sales Funnel API v1"));
-}
+app.UseSwagger();
+app.UseSwaggerUI(c => c.SwaggerEndpoint("/swagger/v1/swagger.json", "Sales Funnel API v1"));
 
 app.UseSerilogRequestLogging();
 app.UseCors();
 app.UseAuthorization();
 app.MapControllers();
-
-// ─── Hangfire Dashboard (restrict in prod with auth filter) ──────────────────
 app.UseHangfireDashboard("/hangfire");
 
-// ─── Register Recurring Jobs ─────────────────────────────────────────────────
 SequenceProcessorJob.Register();
 
 app.Run();

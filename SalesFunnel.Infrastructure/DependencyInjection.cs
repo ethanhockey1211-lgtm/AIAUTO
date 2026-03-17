@@ -14,10 +14,16 @@ public static class DependencyInjection
         this IServiceCollection services,
         IConfiguration config)
     {
-        // Database — SQLite for dev, swap connection string for Postgres in prod
         var connStr = config.GetConnectionString("Default") ?? "Data Source=salesfunnel.db";
+
+        // Auto-detect provider: Postgres if connection string starts with "Host="
         services.AddDbContext<AppDbContext>(opts =>
-            opts.UseSqlite(connStr));
+        {
+            if (connStr.StartsWith("Host=", StringComparison.OrdinalIgnoreCase))
+                opts.UseNpgsql(connStr);
+            else
+                opts.UseSqlite(connStr);
+        });
 
         // Repositories
         services.AddScoped<ILeadRepository, LeadRepository>();
@@ -28,6 +34,7 @@ public static class DependencyInjection
         // Services
         services.AddScoped<IEmailService, EmailService>();
         services.AddScoped<ISmsService, SmsService>();
+        services.AddScoped<IVoiceCallService, VoiceCallService>();
         services.AddScoped<IAILeadScoringService, AILeadScoringService>();
         services.AddScoped<ISequenceEngine, SequenceEngine>();
 
