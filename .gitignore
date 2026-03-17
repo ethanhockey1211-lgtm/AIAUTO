@@ -1,0 +1,24 @@
+## .NET
+bin/
+obj/
+*.user
+*.suo
+.vs/
+*.db
+*.db-shm
+*.db-wal
+
+## Secrets — NEVER commit
+.env
+appsettings.Production.json
+
+## Logs
+logs/
+*.log
+
+## Docker
+.docker/
+
+## OS
+.DS_Store
+Thumbs.db
